@@ -1,77 +1,111 @@
-const express = require("express");
-const app = express();
+const http = require('http');
+const PORT = process.env.PORT || 3000;
 
-async function fetchJSON(url) {
-	const res = await fetch(url);
-	if (!res.ok) throw new Error(res.status + " for " + url);
-	return res.json();
+const cache = new Map();
+const CACHE_MS = 5 * 60 * 1000;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function fetchJSON(url) {
+  return fetch(url, { headers: { Accept: 'application/json' } }).then((res) => {
+    return res.text().then((body) => ({ status: res.status, body: body }));
+  });
 }
 
-// Step 1: user ki saari public experiences (pagination ke saath)
-// FIXED: games.roblox.com/v2 endpoint (purana apis.roblox.com/develop-api kaam nahi karta)
-async function getUserUniverses(userId) {
-	const universes = [];
-	let cursor = "";
-	do {
-		let url = `https://games.roblox.com/v2/users/${userId}/games?accessFilter=Public&limit=50&sortOrder=Asc`;
-		if (cursor) url += `&cursor=${encodeURIComponent(cursor)}`;
-		const json = await fetchJSON(url);
-		universes.push(...(json.data || []));
-		cursor = json.nextPageCursor || "";
-	} while (cursor);
-	return universes;
+async function getGames(userId) {
+  const r = await fetchJSON(
+    'https://games.roblox.com/v2/users/' + userId + '/games?accessFilter=public&limit=50'
+  );
+  const data = JSON.parse(r.body);
+  return data.data || [];
 }
 
-// Step 2: ek experience ke saare gamepasses
-async function getUniverseGamePasses(universeId, gameName) {
-	const passes = [];
-	let cursor = "";
-	do {
-		let url = `https://games.roblox.com/v1/games/${universeId}/game-passes?limit=100&sortOrder=Asc`;
-		if (cursor) url += `&cursor=${encodeURIComponent(cursor)}`;
-		const json = await fetchJSON(url);
-		for (const gp of json.data || []) {
-			passes.push({
-				id: gp.id,
-				name: gp.name,
-				type: "gamepass",
-				price: gp.priceInRobux ?? gp.price ?? 0,
-				game: gameName,
-			});
-		}
-		cursor = json.nextPageCursor || "";
-	} while (cursor);
-	return passes;
+async function tryGamepassEndpoints(universeId) {
+  const urls = [
+    'https://games.roblox.com/v1/games/' + universeId + '/game-passes?limit=100',
+    'https://apis.roblox.com/game-passes/v1/game-passes?universeId=' + universeId + '&pageSize=100',
+    'https://develop.roblox.com/v1/universes/' + universeId + '/list-gamepasses?limit=100'
+  ];
+  const results = [];
+  for (const u of urls) {
+    try {
+      const r = await fetchJSON(u);
+      results.push({ url: u, status: r.status, body: r.body.slice(0, 500) });
+    } catch (e) {
+      results.push({ url: u, error: String(e) });
+    }
+  }
+  return results;
 }
 
-app.get("/items", async (req, res) => {
-	const userId = parseInt(req.query.userId);
-	if (!userId) return res.status(400).json({ error: "userId required" });
-	try {
-		const universes = await getUserUniverses(userId);
-		console.log(`user ${userId}: ${universes.length} experiences mili`);
-		const all = [];
-		for (const uni of universes) {
-			try {
-				const passes = await getUniverseGamePasses(uni.id, uni.name);
-				console.log(`universe ${uni.id} (${uni.name}): ${passes.length} gamepasses`);
-				all.push(...passes);
-				if (all.length >= 200) break; // safety limit
-			} catch (e) {
-				console.error(`universe ${uni.id} fail:`, e.message);
-			}
-			// FIXED: rate-limit safety — har universe ke baad thoda wait
-			await new Promise(r => setTimeout(r, 500));
-		}
-		res.json(all);
-	} catch (e) {
-		console.error("items error:", e.message);
-		res.status(500).json({ error: e.message });
-	}
+async function getItems(userId) {
+  const cached = cache.get(userId);
+  if (cached && Date.now() - cached.fetchedAt < CACHE_MS) return cached.items;
+  const games = await getGames(userId);
+  const items = [];
+  for (const game of games) {
+    const results = await tryGamepassEndpoints(game.id);
+    for (const r of results) {
+      if (r.status === 200) {
+        try {
+          const data = JSON.parse(r.body);
+          const list = data.data || data.gamePasses || [];
+          for (const gp of list) {
+            items.push({ id: gp.id, name: gp.name, type: 'gamepass', gameName: game.name });
+          }
+          break;
+        } catch (e) {}
+      }
+    }
+    await sleep(500);
+  }
+  try {
+    const r = await fetchJSON(
+      'https://catalog.roblox.com/v1/search/items/details?Category=All&CreatorType=User&CreatorTargetId=' + userId + '&Limit=30'
+    );
+    const data = JSON.parse(r.body);
+    for (const it of data.data || []) {
+      items.push({ id: it.id, name: it.name, type: 'clothing' });
+    }
+  } catch (e) {}
+  cache.set(userId, { items: items, fetchedAt: Date.now() });
+  return items;
+}
+
+const server = http.createServer(async function (req, res) {
+  const url = new URL(req.url, 'http://localhost');
+  res.setHeader('Access-Control-Allow-Origin', '*');
+
+  if (url.pathname === '/debug') {
+    const userId = parseInt(url.searchParams.get('userId'));
+    if (!userId) { res.end('userId required'); return; }
+    try {
+      const games = await getGames(userId);
+      const out = { games: games.map(g => ({ id: g.id, name: g.name })) };
+      if (games.length > 0) {
+        out.gamepassTests = await tryGamepassEndpoints(games[0].id);
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(out, null, 2));
+    } catch (e) {
+      res.end(String(e));
+    }
+    return;
+  }
+
+  if (url.pathname === '/items') {
+    const userId = parseInt(url.searchParams.get('userId'));
+    if (!userId) { res.writeHead(400); res.end('userId required'); return; }
+    try {
+      const items = await getItems(userId);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(items));
+    } catch (e) {
+      res.writeHead(500); res.end(String(e));
+    }
+    return;
+  }
+
+  res.end('Booth backend running!');
 });
 
-app.get("/", (req, res) => res.send("donation backend running"));
-
-const port = process.env.PORT || 3000;
-app.listen(port, () => console.log("listening on " + port));
-]]
+server.listen(PORT, function () { console.log('Listening on ' + PORT); });
